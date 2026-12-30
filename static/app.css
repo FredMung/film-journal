@@ -182,6 +182,22 @@ textarea.input { resize: none; }
   padding: 0 16px;
 }
 .dial-head { justify-content: space-between; }
+.lens-value { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.lens-chips {
+  position: relative;   /* offsetLeft of chips is measured from here */
+  display: flex; gap: 8px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none;
+  padding: 4px 16px 6px;
+}
+.lens-chips::-webkit-scrollbar { display: none; }
+.lens-chip {
+  flex: 0 0 auto; border: 1px solid var(--hair); background: var(--card-2);
+  border-radius: 12px; padding: 10px 14px;
+  font-size: 16px; font-weight: 600; color: var(--text-2); font-variant-numeric: tabular-nums;
+}
+.lens-chip.on { border-color: var(--accent); background: rgba(255, 159, 10, 0.14); color: var(--text); }
+.lens-chip-add { color: var(--accent); min-width: 48px; }
+.lens-add { padding: 0 16px 6px; }
+.detail-meta .wide { grid-column: 1 / -1; }
 .dial-value { font-size: 17px; font-weight: 600; color: var(--accent); font-variant-numeric: tabular-nums; }
 .frame-number {
   font-size: 44px; font-weight: 700; letter-spacing: -0.03em;

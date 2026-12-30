@@ -27,6 +27,13 @@ CREATE TABLE IF NOT EXISTS cameras (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
     exposures INTEGER,
+    mount TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lenses (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    mount TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS rolls (
@@ -45,6 +52,7 @@ CREATE TABLE IF NOT EXISTS frames (
     id INTEGER PRIMARY KEY,
     roll_id INTEGER NOT NULL REFERENCES rolls(id) ON DELETE CASCADE,
     frame_no INTEGER NOT NULL,
+    lens TEXT,
     aperture TEXT,
     shutter TEXT,
     note TEXT,
@@ -69,15 +77,32 @@ def connect():
     return conn
 
 
-# The user's cameras (from ~/camera-negative-print/README.md), with frames per roll.
+# The user's cameras (from ~/camera-negative-print/setup/EQUIPMENT.md): frames per roll, lens mount.
 DEFAULT_CAMERAS = [
-    ("Hasselblad 500C/M", 12),
-    ("Mamiya RB67 Pro SD", 10),
-    ("Nikon F", 36),
-    ("Nikon F2", 36),
-    ("Nikon F3", 36),
-    ("Nikon F100", 36),
-    ("Pentax Spotmatic", 36),
+    ("Hasselblad 500C/M", 12, "Hasselblad V"),
+    ("Mamiya RB67 Pro SD", 10, "Mamiya RB"),
+    ("Nikon F", 36, "Nikon F"),
+    ("Nikon F2", 36, "Nikon F"),
+    ("Nikon F3", 36, "Nikon F"),
+    ("Nikon F100", 36, "Nikon F"),
+    ("Pentax Spotmatic", 36, "M42"),
+]
+
+# The user's lenses, same source. A lens shows for every camera with the same mount.
+DEFAULT_LENSES = [
+    ("Distagon 50mm", "Hasselblad V"),
+    ("Planar 80mm", "Hasselblad V"),
+    ("Sonnar 150mm", "Hasselblad V"),
+    ("Sonnar 250mm", "Hasselblad V"),
+    ("Sekor 60mm", "Mamiya RB"),
+    ("Sekor 90mm", "Mamiya RB"),
+    ("Nikkor 20–35mm f/2.8D", "Nikon F"),
+    ("Nikon 50mm f/1.8", "Nikon F"),
+    ("Nikkor 80–200mm f/2.8D", "Nikon F"),
+    ("28mm", "M42"),
+    ("Takumar 35mm f/3.5", "M42"),
+    ("Super-Takumar 50mm f/1.4", "M42"),
+    ("Takumar 135mm f/3.5", "M42"),
 ]
 
 
@@ -89,17 +114,26 @@ def init_db():
         cols = {r[1] for r in conn.execute("PRAGMA table_info(cameras)")}
         if "exposures" not in cols:
             conn.execute("ALTER TABLE cameras ADD COLUMN exposures INTEGER")
+        if "mount" not in cols:
+            conn.execute("ALTER TABLE cameras ADD COLUMN mount TEXT")
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(frames)")}
+        if "lens" not in cols:
+            conn.execute("ALTER TABLE frames ADD COLUMN lens TEXT")
         # client_id: the phone names rolls itself so it can load one while offline.
         cols = {r[1] for r in conn.execute("PRAGMA table_info(rolls)")}
         if "client_id" not in cols:
             conn.execute("ALTER TABLE rolls ADD COLUMN client_id TEXT")
         conn.execute("UPDATE rolls SET client_id = 'r' || id WHERE client_id IS NULL")
         conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS rolls_client_id ON rolls (client_id)")
-        for name, exposures in DEFAULT_CAMERAS:
+        for name, exposures, mount in DEFAULT_CAMERAS:
             conn.execute(
-                "INSERT OR IGNORE INTO cameras (name, exposures, created_at) VALUES (?, ?, ?)",
-                (name, exposures, now_iso()),
+                "INSERT OR IGNORE INTO cameras (name, exposures, mount, created_at) VALUES (?, ?, ?, ?)",
+                (name, exposures, mount, now_iso()),
             )
+            conn.execute("UPDATE cameras SET mount = ? WHERE name = ? AND mount IS NULL", (mount, name))
+        for name, mount in DEFAULT_LENSES:
+            conn.execute("INSERT OR IGNORE INTO lenses (name, mount, created_at) VALUES (?, ?, ?)",
+                         (name, mount, now_iso()))
 
 
 def db():
@@ -271,12 +305,14 @@ def state():
     for roll in active:
         roll["frames"] = frames_for(roll["id"])
     cameras = [dict(r) for r in db().execute("SELECT * FROM cameras ORDER BY name")]
+    lenses = [dict(r) for r in db().execute("SELECT * FROM lenses ORDER BY id")]
     last = db().execute(
         "SELECT camera, film_stock, iso, exposures FROM rolls ORDER BY id DESC LIMIT 1"
     ).fetchone()
     return jsonify(
         active=active,
         cameras=cameras,
+        lenses=lenses,
         last_roll=roll_dict(last),
         sync=_sync_status,
     )
@@ -292,6 +328,26 @@ def add_camera():
                  (name, clean_int(data.get("exposures")), now_iso()))
     db().commit()
     schedule_sync()
+    return jsonify(ok=True)
+
+
+@app.post("/api/lenses")
+def add_lens():
+    data = request.get_json(silent=True) or {}
+    name = clean(data.get("name"), 80)
+    if not name:
+        abort(400)
+    db().execute("INSERT OR IGNORE INTO lenses (name, mount, created_at) VALUES (?, ?, ?)",
+                 (name, clean(data.get("mount"), 80), now_iso()))
+    db().commit()
+    schedule_sync()
+    return jsonify(ok=True)
+
+
+@app.delete("/api/lenses/<int:lens_id>")
+def delete_lens(lens_id):
+    db().execute("DELETE FROM lenses WHERE id = ?", (lens_id,))
+    db().commit()
     return jsonify(ok=True)
 
 
@@ -415,12 +471,12 @@ def save_frame(ref):
         if existing and existing["photo"] and existing["photo"] != photo:
             (PHOTO_DIR / existing["photo"]).unlink(missing_ok=True)
     db().execute(
-        """INSERT INTO frames (roll_id, frame_no, aperture, shutter, note, photo, shot_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+        """INSERT INTO frames (roll_id, frame_no, lens, aperture, shutter, note, photo, shot_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (roll_id, frame_no) DO UPDATE SET
-             aperture = excluded.aperture, shutter = excluded.shutter,
+             lens = excluded.lens, aperture = excluded.aperture, shutter = excluded.shutter,
              note = excluded.note, photo = excluded.photo, shot_at = excluded.shot_at""",
-        (roll_id, frame_no, clean(form.get("aperture"), 10), clean(form.get("shutter"), 10),
+        (roll_id, frame_no, clean(form.get("lens"), 80), clean(form.get("aperture"), 10), clean(form.get("shutter"), 10),
          clean(form.get("note"), 1000), photo, clean(form.get("shot_at"), 40) or now_iso()),
     )
     db().commit()

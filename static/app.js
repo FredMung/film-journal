@@ -30,8 +30,10 @@ const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtDate = (iso) => iso ? new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "—";
 const fmtTime = (iso) => iso ? new Date(iso).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" }) : "";
-const settingsText = (f) => {
-  const parts = [f.aperture && `f/${f.aperture}`, f.shutter].filter(Boolean);
+/** "Planar 80mm" -> "80mm", "Nikkor 20–35mm f/2.8D" -> "20–35mm"; no focal length -> the name. */
+const lensShort = (name) => name?.match(/\d+(?:[–-]\d+)?\s*mm/)?.[0].replace(/\s+/, "") || name;
+const settingsText = (f, full = false) => {
+  const parts = [f.lens && (full ? f.lens : lensShort(f.lens)), f.aperture && `f/${f.aperture}`, f.shutter].filter(Boolean);
   return parts.length ? parts.join("  ·  ") : null;
 };
 
@@ -172,6 +174,62 @@ function setDial(name, value) {
   dials[name].onInput(dials[name].value);
 }
 
+/* ================================================================ lens picker */
+
+/** Lenses that fit a camera: same mount (a camera with no mount set uses its own name). */
+function lensesFor(cameraName) {
+  if (!cameraName) return S.lenses;
+  const cam = S.cameras.find((c) => c.name === cameraName);
+  const mount = cam?.mount || cameraName;
+  return S.lenses.filter((l) => l.mount === mount);
+}
+
+function mountFor(cameraName) {
+  return S.cameras.find((c) => c.name === cameraName)?.mount || cameraName || null;
+}
+
+function renderLensChips() {
+  const names = lensesFor(S.active?.camera).map((l) => l.name);
+  if (S.lens && !names.includes(S.lens)) names.push(S.lens);   // a lens from another mount, or since removed
+  const shorts = names.map(lensShort);
+  const label = (n, i) => (shorts.indexOf(shorts[i]) === shorts.lastIndexOf(shorts[i]) ? shorts[i] : n);
+  $("#lens-chips").innerHTML = names.map((n, i) =>
+    `<button type="button" class="lens-chip ${n === S.lens ? "on" : ""}" data-lens="${esc(n)}">${esc(label(n, i))}</button>`).join("") +
+    `<button type="button" class="lens-chip lens-chip-add" data-lens-add aria-label="Add a lens">＋</button>`;
+  $("#val-lens").textContent = S.lens || "—";
+}
+
+function setLens(name) {
+  S.lens = name || null;
+  renderLensChips();
+  // Keep the picked chip in view, scrolling only the row (never the page).
+  const row = $("#lens-chips"), chip = row.querySelector(".lens-chip.on");
+  if (chip && (chip.offsetLeft < row.scrollLeft || chip.offsetLeft + chip.offsetWidth > row.scrollLeft + row.clientWidth))
+    row.scrollLeft = chip.offsetLeft - 16;
+}
+
+function wireLensPicker() {
+  $("#lens-chips").addEventListener("click", (e) => {
+    const chip = e.target.closest(".lens-chip");
+    if (!chip) return;
+    if ("lensAdd" in chip.dataset) {
+      $("#lens-add").hidden = !$("#lens-add").hidden;
+      if (!$("#lens-add").hidden) $("#lens-new").focus();
+      return;
+    }
+    haptic();
+    setLens(chip.dataset.lens === S.lens ? null : chip.dataset.lens);   // tap again to clear
+  });
+  $("#lens-add-btn").onclick = async () => {
+    const name = $("#lens-new").value.trim();
+    if (!name) return;
+    await enqueue("addLens", name, { name, mount: mountFor(S.active?.camera) });
+    $("#lens-new").value = "";
+    $("#lens-add").hidden = true;
+    setLens(name);
+  };
+}
+
 /* ================================================================ load-roll form */
 
 function cameraOptions(selected) {
@@ -304,16 +362,17 @@ const rollRef = (r) => r.client_id || String(r.id);
 const sameRoll = (r, ref) => r.client_id === ref || String(r.id) === String(ref);
 
 const S = {
-  server: { active: [], cameras: [], last_roll: null, rolls: [] },   // last copy from the Pi
+  server: { active: [], cameras: [], lenses: [], last_roll: null, rolls: [] },   // last copy from the Pi
   ops: [],              // queued changes, oldest first
   online: null,         // null = unknown yet
-  actives: [], cameras: [], lastRoll: null, rolls: [],              // server + ops (what we render)
+  actives: [], cameras: [], lenses: [], lastRoll: null, rolls: [],  // server + ops (what we render)
   currentRef: (() => { try { return localStorage.getItem(CURRENT_KEY); } catch { return null; } })(),
   get active() { return this.actives.find((r) => sameRoll(r, this.currentRef)) || this.actives[0] || null; },
   get frames() { return this.active?.frames || []; },
   knownStocks: [],
   photo: null,          // Blob of a fresh snapshot for the current frame
-  carry: { aperture: null, shutter: null },
+  carry: { aperture: null, shutter: null },   // gains a lens key once a frame is saved
+  lens: null,           // lens picked for the current frame
   exposures: 36,
 };
 
@@ -329,6 +388,7 @@ function applyOps() {
   }));
   const rolls = S.server.rolls.map((r) => ({ ...r }));
   const cameras = S.server.cameras.map((c) => ({ ...c }));
+  const lenses = (S.server.lenses || []).map((l) => ({ ...l }));
   let lastRoll = S.server.last_roll;
 
   for (const op of S.ops) {
@@ -361,6 +421,9 @@ function applyOps() {
       case "addCamera":
         if (!cameras.some((c) => c.name === op.data.name)) cameras.push({ ...op.data, id: null });
         break;
+      case "addLens":
+        if (!lenses.some((l) => l.name === op.data.name)) lenses.push({ ...op.data, id: null });
+        break;
     }
   }
   for (const r of rolls) {
@@ -368,7 +431,7 @@ function applyOps() {
     if (live) r.frame_count = live.frames.length;
   }
   cameras.sort((a, b) => a.name.localeCompare(b.name));
-  Object.assign(S, { actives, rolls, cameras, lastRoll });
+  Object.assign(S, { actives, rolls, cameras, lenses, lastRoll });
   S.knownStocks = [...new Set(rolls.map((r) => r.film_stock).filter(Boolean))];
 }
 
@@ -419,9 +482,10 @@ function sendOp(op) {
     case "updateRoll": return api(`/api/rolls/${ref}`, { method: "PATCH", json: op.data });
     case "finishRoll": return api(`/api/rolls/${ref}/finish`, { method: "POST", json: op.data });
     case "addCamera": return api("/api/cameras", { method: "POST", json: op.data });
+    case "addLens": return api("/api/lenses", { method: "POST", json: op.data });
     case "saveFrame": {
       const fd = new FormData();
-      for (const k of ["frame_no", "aperture", "shutter", "note", "shot_at"]) fd.append(k, op.data[k] ?? "");
+      for (const k of ["frame_no", "lens", "aperture", "shutter", "note", "shot_at"]) fd.append(k, op.data[k] ?? "");
       if (op.photo) fd.append("photo", op.photo, `frame-${op.data.frame_no}.jpg`);
       return api(`/api/rolls/${ref}/frames`, { method: "POST", body: fd, timeout: 60000 });
     }
@@ -431,7 +495,7 @@ function sendOp(op) {
 
 async function pull() {
   const [st, list] = await Promise.all([api("/api/state"), api("/api/rolls")]);
-  S.server = { active: st.active, cameras: st.cameras, last_roll: st.last_roll, rolls: list.rolls };
+  S.server = { active: st.active, cameras: st.cameras, lenses: st.lenses || [], last_roll: st.last_roll, rolls: list.rolls };
   idb.set("server", S.server).catch(() => {});
 }
 
@@ -500,6 +564,7 @@ function renderShoot() {
   dials.frame.mark((v) => logged.has(v), "logged");
 
   $("#recent").innerHTML = frames.slice().reverse().map(frameRow).join("");
+  renderLensChips();
 }
 
 function frameRow(f) {
@@ -526,7 +591,12 @@ function loadFrameIntoForm() {
   // After a reload S.carry is empty: fall back to the most recent frame that had settings.
   const carry = S.carry.aperture || S.carry.shutter ? S.carry
     : frames.filter((x) => x.aperture || x.shutter).sort((a, b) => a.shot_at < b.shot_at ? -1 : 1).pop() || {};
+  // Lens: the one last saved on this roll; a camera with a single lens gets it by default.
+  const fits = lensesFor(S.active?.camera);
+  const lastLens = frames.filter((x) => x.lens).sort((a, b) => a.shot_at < b.shot_at ? -1 : 1).pop()?.lens
+    ?? (fits.length === 1 ? fits[0].name : null);
   $("#frame-status").hidden = !f;
+  setLens(f ? f.lens : "lens" in S.carry ? S.carry.lens : lastLens);
   setDial("aperture", f ? f.aperture : carry.aperture);
   setDial("shutter", f ? f.shutter : carry.shutter);
   $("#note").value = f?.note || "";
@@ -564,12 +634,13 @@ async function saveFrame(blank) {
   const roll = S.active;
   const data = {
     frame_no: no,
+    lens: blank ? null : S.lens,
     aperture: blank ? null : dials.aperture.value,
     shutter: blank ? null : dials.shutter.value,
     note: blank ? "" : $("#note").value.trim(),
     shot_at: new Date().toISOString(),
   };
-  if (!blank) S.carry = { aperture: data.aperture, shutter: data.shutter };
+  if (!blank) S.carry = { aperture: data.aperture, shutter: data.shutter, lens: data.lens };
   haptic();
   toast(blank ? `Frame ${no} skipped` : `Frame ${no} saved`);
   await enqueue("saveFrame", rollRef(roll), data, blank ? null : S.photo);
@@ -673,7 +744,7 @@ function describeSheet(roll, after) {
 }
 
 function frameSheet(roll, f, after) {
-  const settings = settingsText(f);
+  const settings = settingsText(f, true);
   const img = f.thumb ?? (f.photo && `/photos/${f.photo}`);
   openSheet(`
     ${img ? `<img class="sheet-photo" src="${esc(img)}" alt="">` : ""}
@@ -729,6 +800,7 @@ async function renderRollDetail(ref) {
   $("#detail-heading").textContent = r.title || r.film_stock || "Roll";
   const photos = frames.filter((f) => f.thumb || f.photo);
   const img = (f) => f.thumb ?? `/photos/${f.photo}`;
+  const lensesUsed = [...new Set(frames.map((f) => f.lens).filter(Boolean))];
   $("#roll-detail").innerHTML = `
     <div class="card">
       ${r.description ? `<p style="margin:0 0 14px;white-space:pre-wrap">${esc(r.description)}</p>` : ""}
@@ -739,6 +811,7 @@ async function renderRollDetail(ref) {
         <div><small>Frames</small><span>${partial ? r.frame_count ?? "—" : frames.length} / ${r.exposures}</span></div>
         <div><small>Loaded</small><span>${fmtDate(r.started_at)}</span></div>
         <div><small>Finished</small><span>${r.finished_at ? fmtDate(r.finished_at) : "In camera"}</span></div>
+        ${lensesUsed.length ? `<div class="wide"><small>Lens${lensesUsed.length > 1 ? "es" : ""}</small><span>${esc(lensesUsed.join(", "))}</span></div>` : ""}
       </div>
     </div>
     <div class="btn-row">
@@ -880,6 +953,7 @@ function wire() {
   $("#start-roll").onclick = startRoll;
 
   $("#roll-chip").onclick = () => editRollSheet(S.active, rerender);
+  wireLensPicker();
   $("#save-frame").onclick = () => saveFrame(false);
   $("#save-blank").onclick = () => saveFrame(true);
   $("#finish-roll").onclick = finishSheet;
